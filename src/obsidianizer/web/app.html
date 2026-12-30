@@ -322,6 +322,21 @@
     <div id="log" class="log"></div>
   </section>
 
+  <div id="confirmModal" class="modal hidden">
+    <div class="modal-box confirm-box">
+      <div class="modal-head">
+        <span data-i18n="modal.confirm_title">Подтверждение</span>
+        <button id="btnConfirmX" class="modal-close" data-i18n-title="buttons.close" title="Закрыть">×</button>
+      </div>
+      <div id="confirmText" class="confirm-text"></div>
+      <div class="modal-actions">
+        <span class="spacer"></span>
+        <button id="btnConfirmCancel" data-i18n="buttons.cancel">Отмена</button>
+        <button id="btnConfirmOk" class="primary" data-i18n="modal.delete">Удалить</button>
+      </div>
+    </div>
+  </div>
+
   <div id="promptModal" class="modal hidden">
     <div class="modal-box">
       <div class="modal-head">

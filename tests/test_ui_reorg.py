@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 WEB = ROOT / "src" / "obsidianizer" / "web"
 APP_HTML = WEB / "app.html"
 APP_JS = WEB / "app.js"
+APP_CSS = WEB / "app.css"
 CHAT_HTML = WEB / "chat.html"
 CHAT_JS = WEB / "chat.js"
 
@@ -332,3 +333,50 @@ def test_detected_splitters_and_unexclude():
     ):
         assert key in i18n, f"missing {key}"
     assert "TICKET-004" not in i18n
+
+# ── tab-1 folder path column: full path, no 30-char ellipsis ───────────────
+
+
+def test_obs_table_path_column_not_truncated():
+    js = APP_JS.read_text(encoding="utf-8")
+    css = APP_CSS.read_text(encoding="utf-8")
+    assert "mono obs-path" in js
+    assert ".obs-table td.obs-path" in css
+    assert "min-width: 100ch" in css
+    assert "text-overflow: ellipsis" not in css[css.find(".obs-table td.obs-path"): css.find(".obs-table .s-ok")]
+    assert "max-width: 320px" not in css
+
+# ── tab-1 tree: one row per folder, hierarchical order, minus toggle ───────
+
+
+def test_obs_tree_hierarchy_single_entry_and_minus_toggle():
+    js = APP_JS.read_text(encoding="utf-8")
+    i18n = (WEB / "i18n.js").read_text(encoding="utf-8")
+    css = APP_CSS.read_text(encoding="utf-8")
+    # segment-wise hierarchical sort: parent first, nested rows right under it
+    assert "function obsCompareRel" in js
+    assert "rows.sort(function (a, b) { return obsCompareRel(a.rel, b.rel); })" in js
+    # excluded parents keep one leaf row; their descendants are pruned
+    assert "if (excludedSet[parts.slice(0, i).join(\"/\")]) return false;" in js
+    assert "obsRows = kept;" in js
+    # collapse button is a visible +/- box, checkbox stays independent
+    assert 'collapsed ? "+" : "\u2212"' in js
+    assert "obs.collapse_title" in i18n and "obs.expand_title" in i18n
+    assert i18n.count('"obs.collapse_title"') >= 2
+    assert "width: 18px" in css
+
+# ── tab-1 tree starts maximally collapsed (only the scan root visible) ─────
+
+
+def test_obs_tree_starts_maximally_collapsed():
+    js = APP_JS.read_text(encoding="utf-8")
+    assert "function obsMergeScan(r, keepCollapsed)" in js
+    assert 'parents[""] = true;' in js
+    assert "obsCollapsed = {};" in js
+    assert "obsCollapsed[k] = true;" in js
+    assert "obsRootLabel" in js
+    assert "obsKeepCollapsedOnce = true;" in js
+    assert "obsKeepCollapsedOnce === true" in js
+    assert 'addEventListener("click", function () { runObsScan(); })' in js
+    # internal rescan after deleting notes keeps the expanded branches
+    assert "if (!keepCollapsed || !sameRoot)" in js

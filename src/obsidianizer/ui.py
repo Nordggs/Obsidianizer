@@ -169,6 +169,9 @@ def _fetch_latest_release() -> dict | None:
 
 
 LOG_FILE = _user_data_dir() / "obsidianizer.log"
+# Persistent content-hash index for Folder Obsidianizer scans: unchanged files
+# (same size + mtime_ns) are not re-read on the next scan.
+SCAN_INDEX_FILE = _user_data_dir() / "scan-hash-index.json"
 
 logger = logging.getLogger("obsidianizer.ui")
 
@@ -565,7 +568,24 @@ class UIApp:
         self._save_settings()
         return {"ok": True}
 
+    def _scan_cache_file(self) -> Path:
+        """Content-hash index location: next to config.yml (tmp in tests)."""
+        cp = getattr(self.settings, "config_path", None)
+        base = Path(cp).parent if cp else SCAN_INDEX_FILE.parent
+        return base / "scan-hash-index.json"
+
     def obs_scan(self, path: str = "") -> dict:
+        """Read-only scan with the persistent content-hash cache enabled."""
+
+        from .obsidianize import HashCache, use_hash_cache
+
+        cache = HashCache.load(self._scan_cache_file())
+        with use_hash_cache(cache):
+            res = self._obs_scan_impl(path)
+        cache.save()
+        return res
+
+    def _obs_scan_impl(self, path: str = "") -> dict:
         """Read-only scan: folder tree + card statuses + change details.
 
         Writes nothing. For every folder with an existing card the response
@@ -583,6 +603,7 @@ class UIApp:
             discover_dir_rels,
             format_changes,
             notes_file_path,
+            owned_artifacts,
             scan_tree,
         )
         from .exclusions import (
@@ -688,6 +709,11 @@ class UIApp:
                         diff.get("notes_changed") if diff else None,
                     )
 
+                try:
+                    notes_count = len(owned_artifacts(folder.path))
+                except Exception:  # noqa: BLE001 — count never breaks scan
+                    notes_count = 0
+
                 folders.append(
                     {
                         "rel": rel,
@@ -702,6 +728,9 @@ class UIApp:
                         "excluded": excluded_flag,
                         "kind": kind,
                         "checked_default": not excluded_flag,
+                        # Obsidianizer-owned files (card + notes + review) the
+                        # cleanup button would delete for this folder.
+                        "notes_count": notes_count,
                     }
                 )
             # excluded_dirs: ALL excluded rels (union rule), two groups:
@@ -721,6 +750,14 @@ class UIApp:
                         }
                     )
                 else:
+                    notes_count = 0
+                    if rel_d:
+                        try:
+                            notes_count = len(
+                                owned_artifacts(root.joinpath(*rel_d.split("/")))
+                            )
+                        except Exception:  # noqa: BLE001
+                            notes_count = 0
                     excluded_dirs.append(
                         {
                             "rel": rel_d,
@@ -728,6 +765,7 @@ class UIApp:
                             "checked_default": False,
                             "card": "excluded",
                             "in_tree": False,
+                            "notes_count": notes_count,
                         }
                     )
             changed_n = sum(1 for f in folders if f["card"] in ("stale", "missing"))
@@ -850,8 +888,9 @@ class UIApp:
         selection: set[str] | None = None,
         selection_provided: bool = False,
     ) -> None:
-        from .obsidianize import scan_tree, update_cards
+        from .obsidianize import HashCache, scan_tree, update_cards
 
+        cache = HashCache.load(self._scan_cache_file())
         try:
             tree = scan_tree(root, cfg)
             total = len(tree) if recursive else 1
@@ -892,7 +931,9 @@ class UIApp:
                 recursive=recursive,
                 selection=selection,
                 selection_provided=selection_provided,
+                hash_cache=cache,
             )
+            cache.save()
             self._on_event(
                 Event(
                     EventType.OBS_FINISHED,
@@ -913,6 +954,63 @@ class UIApp:
             self._on_event(Event(EventType.OBS_ERROR, message=str(exc)))
         finally:
             self._busy = False
+
+    def obs_cleanup_excluded(self, opts: dict | None = None) -> dict:
+        """Delete Obsidianizer-created notes in unchecked/excluded folders.
+
+        ``opts``: ``{"path": str, "rels": [rel...], "protect": [rel...],
+        "dry_run": bool}``. Only own cards (``obsidianizer: true``), their
+        paired ``*_заметки.md`` and own ``*_обзор.md`` reviews are removed;
+        foreign files are reported as ``skipped`` and never touched. Returns
+        ``{ok, root, dirs, removed, skipped, failed, count}``.
+        """
+        from .obsidianize import _norm_sel_rel, cleanup_excluded_artifacts
+
+        opts = opts or {}
+        path = (
+            str(opts.get("path") or "").strip()
+            or str(self.settings.obsidianize_dir).strip()
+        )
+        if not path:
+            return {"ok": False, "error": tr("err.no_folder")}
+        root = Path(path).expanduser()
+        if not root.is_dir():
+            return {"ok": False, "error": tr("err.folder_missing", path=root)}
+        try:
+            rels: list[str] = []
+            for r in opts.get("rels") or []:
+                n = _norm_sel_rel(r)
+                if n is not None and n not in rels:
+                    rels.append(n)
+            protect: list[str] = []
+            for r in opts.get("protect") or []:
+                n = _norm_sel_rel(r)
+                if n is not None and n not in protect:
+                    protect.append(n)
+            dry_run = bool(opts.get("dry_run"))
+            summary = cleanup_excluded_artifacts(
+                root, rels, protect=protect, dry_run=dry_run
+            )
+            logger.info(
+                "Obs cleanup: root=%s dirs=%d removed=%d skipped=%d failed=%d dry_run=%s",
+                root,
+                summary.dirs,
+                len(summary.removed),
+                len(summary.skipped),
+                len(summary.failed),
+                dry_run,
+            )
+            return {
+                "ok": True,
+                "root": str(root),
+                "dirs": summary.dirs,
+                "removed": list(summary.removed),
+                "skipped": list(summary.skipped),
+                "failed": list(summary.failed),
+                "count": len(summary.removed),
+            }
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)}
 
     def obs_open_folder(self, path: str = "") -> dict:
         """Open the scanned folder in the system file manager."""

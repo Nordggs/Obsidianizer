@@ -29,6 +29,45 @@
     s.className = "status-text" + (cls ? " " + cls : "");
   }
 
+  // In-app confirmation modal. Native window.confirm never appears in the
+  // pywebview/WebView2 window, so every user-facing question goes through this
+  // DOM modal instead. Resolves true (OK) / false (Cancel / Esc / backdrop).
+  function uiConfirm(message, okKey) {
+    return new Promise(function (resolve) {
+      const modal = $("confirmModal");
+      const text = $("confirmText");
+      if (!modal || !text) { resolve(window.confirm(message)); return; }
+      text.textContent = message;
+      modal.classList.remove("hidden");
+      const okBtn = $("btnConfirmOk");
+      if (okBtn) okBtn.textContent = t(okKey || "modal.delete");
+      const cancelBtn = $("btnConfirmCancel");
+      const xBtn = $("btnConfirmX");
+      function done(value) {
+        modal.classList.add("hidden");
+        okBtn.removeEventListener("click", onOk);
+        cancelBtn.removeEventListener("click", onCancel);
+        if (xBtn) xBtn.removeEventListener("click", onCancel);
+        modal.removeEventListener("click", onBackdrop);
+        document.removeEventListener("keydown", onKey);
+        resolve(value);
+      }
+      function onOk() { done(true); }
+      function onCancel() { done(false); }
+      function onBackdrop(e) { if (e.target === modal) done(false); }
+      function onKey(e) {
+        if (e.key === "Escape") done(false);
+        if (e.key === "Enter") done(true);
+      }
+      okBtn.addEventListener("click", onOk);
+      cancelBtn.addEventListener("click", onCancel);
+      if (xBtn) xBtn.addEventListener("click", onCancel);
+      modal.addEventListener("click", onBackdrop);
+      document.addEventListener("keydown", onKey);
+      okBtn.focus();
+    });
+  }
+
   function setBusy(value) {
     busy = value;
     if (value) closeModelDropdown();
@@ -1129,14 +1168,16 @@
   }
 
   function deleteTopicAction(topic) {
-    if (!window.confirm(t("modal.delete_confirm", { name: topic.name }))) return;
-    api.delete_topic(topic.topic_id).then(function (r) {
-      if (!r || r.ok === false) {
-        setStatus(t("status.delete_failed") + ((r && r.error) || t("status.err_generic")), "err");
-        return;
-      }
-      setStatus(t("status.topic_deleted"), "ok");
-      refreshTopicManage();
+    uiConfirm(t("modal.delete_confirm", { name: topic.name })).then(function (ok) {
+      if (!ok) return;
+      api.delete_topic(topic.topic_id).then(function (r) {
+        if (!r || r.ok === false) {
+          setStatus(t("status.delete_failed") + ((r && r.error) || t("status.err_generic")), "err");
+          return;
+        }
+        setStatus(t("status.topic_deleted"), "ok");
+        refreshTopicManage();
+      });
     });
   }
 
@@ -1177,10 +1218,22 @@
   // surviving rels are kept across rescans.
 
   let obsRows = [];       // merged folders + excluded_dirs, deduped by rel
-  let obsChecked = {};    // rel -> bool (survives rescans)
+  let obsChecked = {};    // rel -> bool ("should be Obsidianized"; survives rescans)
   let obsCollapsed = {};  // rel -> bool, hidden subtree (visibility only, never selection)
+  let obsIndeterminate = {}; // rel -> true: checked, but subtree not fully obsidianized
   let obsRules = null;
   let obsScannedRoot = ""; // r.root of the last successful scan (stale guard)
+  let obsRootLabel = "";   // display label of the root row (full scanned path)
+  let obsKeepCollapsedOnce = false; // internal rescan keeps expanded branches
+
+  // A checkbox means "this folder must be Obsidianized":
+  //   unchecked  -> must be empty; Obsidianize removes Obsidianizer files
+  //   checked    -> must be Obsidianized; Obsidianize creates/updates cards
+  //   muted green (checked + indeterminate) -> checked, but some folders in
+  //     the subtree still have no card (new folders) or excluded folders still
+  //     hold cards that Obsidianize will clean.
+  // Exclusions always win: excluded folders are unchecked, disabled and cleaned
+  // on the next Obsidianize.
 
   const OBS_KIND_LABEL = {
     system: "obs.system_excluded",
@@ -1193,7 +1246,24 @@
     return rel.split("/").length;
   }
 
-  function obsMergeScan(r) {
+  // Hierarchical order: compare by path segments, parent before children, so
+  // every nested folder is listed strictly under its parent (never scattered
+  // among sibling folders with a similar name).
+  function obsCompareRel(a, b) {
+    if (a === b) return 0;
+    if (a === "") return -1;
+    if (b === "") return 1;
+    const pa = a.split("/");
+    const pb = b.split("/");
+    const n = Math.min(pa.length, pb.length);
+    for (let i = 0; i < n; i++) {
+      const c = pa[i].localeCompare(pb[i], undefined, { sensitivity: "base", numeric: true });
+      if (c !== 0) return c;
+    }
+    return pa.length - pb.length;
+  }
+
+  function obsMergeScan(r, keepCollapsed) {
     const byRel = {};
     (r.folders || []).forEach(function (f) {
       byRel[f.rel] = {
@@ -1201,6 +1271,7 @@
         excluded: !!f.excluded, kind: f.kind || null,
         inTree: true,
         checkedDefault: f.checked_default !== false,
+        notesCount: f.notes_count || 0,
       };
     });
     (r.excluded_dirs || []).forEach(function (e) {
@@ -1217,32 +1288,112 @@
           excluded: true, kind: e.kind || "hidden-only",
           inTree: false,
           checkedDefault: false,
+          notesCount: e.notes_count || 0,
         };
       }
     });
     const rows = Object.keys(byRel).map(function (k) { return byRel[k]; });
-    rows.sort(function (a, b) {
-      if (a.rel === "") return -1;
-      if (b.rel === "") return 1;
-      return a.rel.localeCompare(b.rel);
+    rows.sort(function (a, b) { return obsCompareRel(a.rel, b.rel); });
+    // Exclusion covers the whole subtree: keep one leaf row per excluded
+    // directory and drop its descendants (they are already covered by the
+    // rule). Each folder therefore appears exactly once in the list, and an
+    // excluded branch never floods the table with nested rows.
+    const excludedSet = {};
+    rows.forEach(function (row) { if (row.excluded) excludedSet[row.rel] = true; });
+    const kept = rows.filter(function (row) {
+      if (!row.rel) return true;
+      const parts = row.rel.split("/");
+      for (let i = 1; i < parts.length; i++) {
+        if (excludedSet[parts.slice(0, i).join("/")]) return false;
+      }
+      return true;
     });
-    rows.forEach(function (row) {
-      if (obsChecked[row.rel] === undefined) obsChecked[row.rel] = row.checkedDefault;
-    });
+    const keepSet = {};
+    kept.forEach(function (row) { keepSet[row.rel] = true; });
     // drop checks and collapse flags of vanished rels
     Object.keys(obsChecked).forEach(function (k) {
-      if (!byRel[k]) delete obsChecked[k];
+      if (!keepSet[k]) delete obsChecked[k];
     });
-    Object.keys(obsCollapsed).forEach(function (k) {
-      if (!byRel[k]) delete obsCollapsed[k];
+    // Parent folders = every rel that has at least one row below it (the
+    // root "" is the parent of all top-level folders).
+    const parents = {};
+    kept.forEach(function (row) {
+      if (!row.rel) return;
+      const parts = row.rel.split("/");
+      parents[""] = true;
+      for (let i = 1; i < parts.length; i++) {
+        parents[parts.slice(0, i).join("/")] = true;
+      }
     });
-    obsRows = rows;
+    const rootKey = normObsPath(r.root || "");
+    const sameRoot = obsScannedRoot !== "" && obsScannedRoot === rootKey;
+
+    // Default check state from disk: a non-excluded folder is checked when it
+    // or a nested folder already has Obsidianizer files (or when a non-root
+    // parent is checked — new subfolders inside an Obsidianized project are
+    // pulled in automatically). The root row is an aggregate: its own check
+    // does not force every top-level project to be checked.
+    const byRelKept = {};
+    kept.forEach(function (row) { byRelKept[row.rel] = row; });
+    const subtreeOwned = {};
+    kept.forEach(function (row) {
+      if (row.excluded || obsNotesCount(row) <= 0) return;
+      subtreeOwned[row.rel] = true;
+      let cur = row.rel;
+      while (cur) {
+        cur = obsParentRel(cur);
+        if (cur === null) break;
+        subtreeOwned[cur] = true;
+      }
+    });
+    kept.forEach(function (row) {
+      if (row.excluded) {
+        row.checkedDefault = false;
+        return;
+      }
+      if (row.rel === "") {
+        row.checkedDefault = !!subtreeOwned[""];
+        return;
+      }
+      const parent = obsParentRel(row.rel);
+      const parentRow = byRelKept[parent];
+      const parentChecked = !!(parentRow && parent !== "" && parentRow.checkedDefault);
+      row.checkedDefault = !!subtreeOwned[row.rel] || parentChecked;
+    });
+
+    if (!sameRoot) obsChecked = {};
+    kept.forEach(function (row) {
+      if (row.excluded) {
+        obsChecked[row.rel] = false;
+      } else if (obsChecked[row.rel] === undefined) {
+        obsChecked[row.rel] = row.checkedDefault;
+      }
+    });
+
+    if (!keepCollapsed || !sameRoot) {
+      // Maximal collapse: every folder with children starts collapsed, so
+      // only the scan root is visible until the user expands branches (+).
+      obsCollapsed = {};
+      Object.keys(parents).forEach(function (k) { obsCollapsed[k] = true; });
+    } else {
+      // Internal rescan (e.g. after deleting notes): keep the user's expanded
+      // branches; newly appeared parent folders start collapsed.
+      Object.keys(obsCollapsed).forEach(function (k) {
+        if (!keepSet[k] || !parents[k]) delete obsCollapsed[k];
+      });
+      Object.keys(parents).forEach(function (k) {
+        if (obsCollapsed[k] === undefined) obsCollapsed[k] = true;
+      });
+    }
+    obsRows = kept;
     obsRules = r.rules || null;
-    obsScannedRoot = normObsPath(r.root || "");
+    obsRootLabel = String(r.root || "");
+    obsScannedRoot = rootKey;
   }
 
   function normObsPath(p) {
-    return String(p || "").trim().replace(/[\\/]+$/, "");
+    return String(p || "").trim().replace(/[\\/]+$/, "")
+      .replace(/\//g, "\\").toLowerCase();
   }
 
   function obsSelectionFresh(path) {
@@ -1259,14 +1410,174 @@
     return { found: obsRows.length, selected: sel, excluded: exc };
   }
 
+  function obsNotesCount(row) {
+    if (!row) return 0;
+    if (row.data && row.data.notes_count) return row.data.notes_count;
+    return row.notesCount || 0;
+  }
+
+  // A folder row plus every nested row below it (root "" covers the whole tree).
+  function obsDescendants(rel) {
+    if (rel === "") return obsRows.slice();
+    const prefix = rel + "/";
+    return obsRows.filter(function (row) {
+      return row.rel === rel || row.rel.indexOf(prefix) === 0;
+    });
+  }
+
+  function obsParentRel(rel) {
+    if (!rel) return null;
+    const i = rel.lastIndexOf("/");
+    return i < 0 ? "" : rel.slice(0, i);
+  }
+
+  function obsMarkAncestors(rel) {
+    let cur = rel;
+    while (cur) {
+      cur = obsParentRel(cur);
+      if (cur === null) break;
+      const row = obsRows.find(function (r) { return r.rel === cur; });
+      if (row && !row.excluded) obsChecked[cur] = true;
+    }
+  }
+
+  function obsSetBranch(rel, state) {
+    obsDescendants(rel).forEach(function (row) {
+      if (state && row.excluded) return; // exclusions always win
+      obsChecked[row.rel] = state;
+    });
+    // Checking a nested folder also checks its ancestor containers, so their
+    // cards are kept in sync instead of being cleaned as unchecked.
+    if (state) obsMarkAncestors(rel);
+  }
+
+  // Muted-green (indeterminate) state: the folder is checked, but its subtree
+  // is not fully Obsidianized — some checked folder has no card yet, or an
+  // excluded folder still holds Obsidianizer files that the next Obsidianize
+  // will clean. Unchecked folders are never indeterminate.
+  function obsRecomputeIndeterminate() {
+    obsIndeterminate = {};
+    const byRel = {};
+    obsRows.forEach(function (row) { byRel[row.rel] = row; });
+    const children = {};
+    obsRows.forEach(function (row) {
+      if (!row.rel) return;
+      const p = obsParentRel(row.rel);
+      (children[p] = children[p] || []).push(row.rel);
+    });
+    const hasCard = function (row) {
+      if (!row || row.excluded || !row.inTree) return false;
+      return !!(row.data && row.data.card !== "missing");
+    };
+    function walk(rel) {
+      const row = byRel[rel];
+      let missing = false;
+      let excludedOwned = false;
+      if (row) {
+        if (row.excluded) {
+          if (obsNotesCount(row) > 0) excludedOwned = true;
+        } else if (obsChecked[rel] && !hasCard(row)) {
+          missing = true;
+        }
+      }
+      (children[rel] || []).forEach(function (c) {
+        const sub = walk(c);
+        missing = missing || sub.missing;
+        excludedOwned = excludedOwned || sub.excludedOwned;
+      });
+      if (row) {
+        obsIndeterminate[rel] = !row.excluded && !!obsChecked[rel] &&
+          (missing || excludedOwned);
+      }
+      return { missing: missing, excludedOwned: excludedOwned };
+    }
+    walk("");
+    obsRows.forEach(function (row) {
+      if (obsIndeterminate[row.rel] === undefined) {
+        obsIndeterminate[row.rel] = !row.excluded && !!obsChecked[row.rel] && !hasCard(row);
+      }
+    });
+  }
+
+  // Unchecking only MARKS folders for cleanup; actual deletion happens when
+  // Obsidianize runs. Show an OK/Cancel question first: OK keeps the boxes
+  // unchecked (pending cleanup), Cancel restores the snapshot (boxes back on).
+  function obsOfferCleanup(rows, snapshot) {
+    if (!api) return;
+    const path = $("obsDir").value.trim();
+    if (!path) return;
+    const targets = (rows || []).filter(function (row) {
+      return row && !obsChecked[row.rel];
+    });
+    if (targets.length === 0) return;
+    const targetSet = {};
+    targets.forEach(function (row) { targetSet[row.rel] = true; });
+    const protect = [];
+    obsRows.forEach(function (row) {
+      if (!row.excluded && obsChecked[row.rel] && !targetSet[row.rel]) protect.push(row.rel);
+    });
+    const base = {
+      path: path,
+      rels: targets.map(function (row) { return row.rel; }),
+      protect: protect,
+    };
+    api.obs_cleanup_excluded(Object.assign({ dry_run: true }, base)).then(function (r) {
+      if (!r || r.ok === false || !r.count) return;
+      const msg = targets.length === 1
+        ? t("obs.uncheck_delete_confirm_one", {
+            name: targets[0].rel || "·",
+            files: r.count,
+          })
+        : t("obs.uncheck_delete_confirm_many", {
+            n: targets.length,
+            files: r.count,
+          });
+      return uiConfirm(msg, "modal.ok").then(function (ok) {
+        if (!ok) {
+          if (snapshot) {
+            obsChecked = {};
+            Object.keys(snapshot).forEach(function (k) { obsChecked[k] = snapshot[k]; });
+          }
+          renderObsTable();
+          return;
+        }
+        setStatus(t("obs.cleanup_pending", { n: r.count }), "warn");
+      });
+    }).catch(function (err) {
+      setStatus("Cleanup: " + ((err && err.message) || String(err || "") || "—"), "err");
+    });
+  }
+
   function obsSetAll(v) {
-    obsRows.forEach(function (row) { obsChecked[row.rel] = v; });
+    const snapshot = Object.assign({}, obsChecked);
+    if (v === false) {
+      obsRows.forEach(function (row) { obsChecked[row.rel] = false; });
+      renderObsTable();
+      obsOfferCleanup(obsRows.slice(), snapshot);
+      return;
+    }
+    obsRows.forEach(function (row) { obsChecked[row.rel] = row.excluded ? false : true; });
     renderObsTable();
   }
 
   function obsInvert() {
-    obsRows.forEach(function (row) { obsChecked[row.rel] = !obsChecked[row.rel]; });
+    const snapshot = Object.assign({}, obsChecked);
+    obsRows.forEach(function (row) {
+      obsChecked[row.rel] = row.excluded ? false : !obsChecked[row.rel];
+    });
+    // Cascade: a non-root parent's state wins over its nested subtree.
+    obsRows.forEach(function (row) {
+      if (row.excluded || row.rel === "") return;
+      const state = !!obsChecked[row.rel];
+      obsDescendants(row.rel).forEach(function (d) {
+        if (!d.excluded) obsChecked[d.rel] = state;
+      });
+    });
+    const off = obsRows.filter(function (row) {
+      return !row.excluded && !obsChecked[row.rel];
+    });
     renderObsTable();
+    obsOfferCleanup(off, snapshot);
   }
 
   let obsKidRels = {};  // rel -> true when it has row descendants (rebuilt per render)
@@ -1310,13 +1621,32 @@
   }
 
   function obsBranch(rel, v) {
-    const prefix = rel ? rel + "/" : "";
-    obsRows.forEach(function (row) {
-      if (row.rel === rel || (prefix && row.rel.indexOf(prefix) === 0)) {
-        obsChecked[row.rel] = (v === "invert") ? !obsChecked[row.rel] : v;
-      }
+    const branch = obsDescendants(rel);
+    const snapshot = Object.assign({}, obsChecked);
+    if (v === true) {
+      obsSetBranch(rel, true);
+      renderObsTable();
+      return;
+    }
+    if (v === false) {
+      obsSetBranch(rel, false);
+    } else {
+      branch.forEach(function (row) {
+        obsChecked[row.rel] = row.excluded ? false : !obsChecked[row.rel];
+      });
+      branch.forEach(function (row) {
+        if (row.excluded || row.rel === "") return;
+        const state = !!obsChecked[row.rel];
+        obsDescendants(row.rel).forEach(function (d) {
+          if (!d.excluded) obsChecked[d.rel] = state;
+        });
+      });
+    }
+    const off = branch.filter(function (row) {
+      return !row.excluded && !obsChecked[row.rel];
     });
     renderObsTable();
+    obsOfferCleanup(off, snapshot);
   }
 
   function obsAddToExcludes(rel) {
@@ -1402,9 +1732,18 @@
     return " <span class='dim'>[" + escHtml(t(key)) + "]</span>";
   }
 
+  function obsPendingCleanupCount() {
+    let n = 0;
+    obsRows.forEach(function (row) {
+      if (!obsChecked[row.rel]) n += obsNotesCount(row);
+    });
+    return n;
+  }
+
   function renderObsTable() {
     const box = $("obsResult");
     const c = obsCounts();
+    obsRecomputeIndeterminate();
     obsRebuildKids();
     let html = "<div class='row' style='margin-bottom:6px'>" +
       "<span>" + escHtml(t("obs.counters", { found: c.found, selected: c.selected, excluded: c.excluded })) + "</span>" +
@@ -1466,19 +1805,28 @@
       const pad = row.rel ? obsDepth(row.rel) * 16 : 0;
       const files = row.inTree ? f.files : "—";
       const subs = row.inTree ? f.subfolders : "—";
-      const checked = obsChecked[row.rel] ? " checked" : "";
+      const isChecked = !row.excluded && !!obsChecked[row.rel];
+      const isIndet = isChecked && !!obsIndeterminate[row.rel];
+      const checked = isChecked ? " checked" : "";
+      let cbExtra = "";
+      if (row.excluded) {
+        cbExtra = " disabled title='" + escHtml(t("obs.excluded_disabled")) + "'";
+      } else if (isIndet) {
+        cbExtra = " class='obs-indet' title='" + escHtml(t("obs.indet_title")) + "'";
+      }
       const kids = !!obsKidRels[row.rel];
       const collapsed = !!obsCollapsed[row.rel];
       const icon = kids ? (collapsed ? "📁 " : "📂 ") : "📁 ";
       const toggle = kids ?
-        "<button class='obs-toggle' data-obs-toggle='" + escHtml(row.rel) + "'>" +
-        (collapsed ? "▸" : "▾") + "</button>" : "";
+        "<button class='obs-toggle' data-obs-toggle='" + escHtml(row.rel) +
+        "' title='" + escHtml(t(collapsed ? "obs.expand_title" : "obs.collapse_title")) +
+        "'>" + (collapsed ? "+" : "−") + "</button>" : "";
       const hidden = obsIsHidden(row.rel) ? " style='display:none'" : "";
       return "<tr data-rel='" + escHtml(row.rel) + "'" + hidden + ">" +
         "<td>" + toggle + "</td><td><input type='checkbox' data-obs-check='" +
-        escHtml(row.rel) + "'" + checked + "></td>" +
-        "<td class='mono'><span style='display:inline-block;width:" + pad + "px'></span>" +
-        icon + escHtml(row.rel || "·") + obsBadge(row.excluded ? row.kind : null) + "</td>" +
+        escHtml(row.rel) + "'" + checked + cbExtra + "></td>" +
+        "<td class='mono obs-path'><span style='display:inline-block;width:" + pad + "px'></span>" +
+        icon + escHtml(row.rel || obsRootLabel || "·") + obsBadge(row.excluded ? row.kind : null) + "</td>" +
         "<td>" + files + "</td>" +
         "<td>" + (cc.drafting || 0) + "</td>" +
         "<td>" + (cc.tables || 0) + "</td>" +
@@ -1498,8 +1846,22 @@
     box.onchange = function (e) {
       const cb = e.target && e.target.closest ? e.target.closest("[data-obs-check]") : null;
       if (!cb || !box.contains(cb)) return;
-      obsChecked[cb.getAttribute("data-obs-check")] = cb.checked;
+      const rel = cb.getAttribute("data-obs-check");
+      const row = obsRows.find(function (r) { return r.rel === rel; });
+      if (!row || row.excluded) { renderObsTable(); return; }
+      if (cb.checked) {
+        // Checking a folder marks its whole non-excluded subtree for
+        // Obsidianization; nothing is created until Obsidianize is pressed.
+        obsSetBranch(rel, true);
+        renderObsTable();
+        return;
+      }
+      // Unchecking only marks the subtree for cleanup on the next Obsidianize.
+      // Ask OK/Cancel first; Cancel restores the previous checkbox state.
+      const snapshot = Object.assign({}, obsChecked);
+      obsSetBranch(rel, false);
       renderObsTable();
+      obsOfferCleanup(obsDescendants(rel), snapshot);
     };
     box.onclick = function (e) {
       const un = e.target && e.target.closest ? e.target.closest("[data-obs-unexclude]") : null;
@@ -1535,15 +1897,17 @@
     document.removeEventListener("click", obsHideCtx);
     document.addEventListener("click", obsHideCtx);
     const cc2 = obsCounts();
+    const pending = obsPendingCleanupCount();
     const runBtn = $("btnObsRun");
     if (runBtn) {
       runBtn.textContent = "✨ " + t("obs.run_n", { n: cc2.selected });
-      runBtn.disabled = cc2.selected === 0;
-      runBtn.title = cc2.selected === 0 ? t("obs.zero_selection") : t("obs.run_title");
+      runBtn.disabled = cc2.selected === 0 && pending === 0;
+      runBtn.title = (cc2.selected === 0 && pending === 0)
+        ? t("obs.zero_selection") : t("obs.run_title");
     }
   }
 
-  function renderObsScan(r) {
+  function renderObsScan(r, keepCollapsed) {
     obsBusyStop();
     const box = $("obsResult");
     $("obsResultSection").classList.remove("hidden");
@@ -1551,18 +1915,20 @@
     applyObsResultHeight();
     if (!r || r.ok === false) {
       box.innerHTML = "";
-      obsRows = []; obsChecked = {}; obsCollapsed = {}; obsRules = null; obsScannedRoot = "";
+      obsRows = []; obsChecked = {}; obsCollapsed = {}; obsIndeterminate = {};
+      obsRules = null; obsScannedRoot = ""; obsRootLabel = "";
       setStatus(((r && r.error) || t("status.scan_error")), "err");
       return;
     }
     if (!r.folders || (r.folders.length === 0 && !(r.excluded_dirs || []).length)) {
       box.innerHTML = '<p class="dim"></p>';
       box.firstChild.textContent = t("obs.no_files");
-      obsRows = []; obsChecked = {}; obsCollapsed = {}; obsRules = null; obsScannedRoot = "";
+      obsRows = []; obsChecked = {}; obsCollapsed = {}; obsIndeterminate = {};
+      obsRules = null; obsScannedRoot = ""; obsRootLabel = "";
       setStatus(t("status.obs_empty", { root: r.root }), "warn");
       return;
     }
-    obsMergeScan(r);
+    obsMergeScan(r, keepCollapsed === true);
     renderObsTable();
     const cc = obsCounts();
     setStatus("Obsidianize: " + t("obs.counters", { found: cc.found, selected: cc.selected, excluded: cc.excluded }) + " · " + r.root, "ok");
@@ -1602,7 +1968,9 @@
     const path = $("obsDir").value.trim();
     if (!path) { setStatus(t("status.pick_scan_folder"), "err"); return; }
     obsBusyStart(path);
-    api.obs_scan(path).then(renderObsScan).catch(function (err) {
+    const keep = obsKeepCollapsedOnce === true;
+    obsKeepCollapsedOnce = false;
+    api.obs_scan(path).then(function (r) { renderObsScan(r, keep); }).catch(function (err) {
       obsBusyStop();
       const msg = t("status.scan_error") + ((err && err.message) || String(err || "") || "—");
       setStatus(msg, "err");
@@ -1735,31 +2103,65 @@
     // A changed folder path without a rescan falls back to the legacy
     // full-tree run instead of silently applying foreign rels.
     const fresh = obsSelectionFresh(path);
-    const selection = fresh ? obsRows.filter(function (row) { return obsChecked[row.rel]; })
-      .map(function (row) { return row.rel; }) : [];
-    if (fresh && selection.length === 0) {
+    const selection = fresh ? obsRows.filter(function (row) {
+      return !row.excluded && obsChecked[row.rel];
+    }).map(function (row) { return row.rel; }) : [];
+    const unchecked = fresh ? obsRows.filter(function (row) {
+      return !obsChecked[row.rel];
+    }).map(function (row) { return row.rel; }) : [];
+    if (fresh && selection.length === 0 && obsPendingCleanupCount() === 0) {
       setStatus(t("obs.zero_selection"), "warn");
       return;
     }
     $("obsResultSection").classList.add("hidden");
     $("obsSplitter").classList.add("hidden");
-    setStatus(t("status.obs_starting"), null);
-    api.obs_obsidianize({
-      path: path,
-      recursive: $("obsRecursive").checked,
-      gallery: $("obsGallery").checked,
-      adopt: $("obsAdopt").checked,
-      rebuild: $("obsRebuild").checked,
-      vault_root: $("obsVaultRoot").value.trim(),
-      gallery_prefix: $("obsGalleryPrefix").value.trim(),
-      template: $("obsTemplate").value,
-      selection: selection,
-      selection_provided: fresh,
-    }).then(function (r) {
-      if (!r || r.ok === false) {
-        setStatus("Obsidianize: " + ((r && r.error) || t("status.run_failed")), "err");
+    const startObsidianize = function () {
+      if (fresh && selection.length === 0) {
+        // Nothing to create — only the cleanup of unchecked folders was due.
+        setStatus(t("obs.cleanup_pending_done"), "ok");
+        obsKeepCollapsedOnce = true;
+        runObsScan();
+        return;
       }
-    });
+      setStatus(t("status.obs_starting"), null);
+      api.obs_obsidianize({
+        path: path,
+        recursive: $("obsRecursive").checked,
+        gallery: $("obsGallery").checked,
+        adopt: $("obsAdopt").checked,
+        rebuild: $("obsRebuild").checked,
+        vault_root: $("obsVaultRoot").value.trim(),
+        gallery_prefix: $("obsGalleryPrefix").value.trim(),
+        template: $("obsTemplate").value,
+        selection: selection,
+        selection_provided: fresh,
+      }).then(function (r) {
+        if (!r || r.ok === false) {
+          setStatus("Obsidianize: " + ((r && r.error) || t("status.run_failed")), "err");
+        }
+      });
+    };
+    if (fresh && unchecked.length > 0) {
+      // Synchronize: unchecked folders (and excluded folders, which always
+      // win) are cleaned before the selected folders are Obsidianized.
+      setStatus(t("status.obs_cleaning"), null);
+      api.obs_cleanup_excluded({
+        path: path,
+        rels: unchecked,
+        protect: selection,
+        dry_run: false,
+      }).then(function (res) {
+        if (!res || res.ok === false) {
+          setStatus("Cleanup: " + ((res && res.error) || t("status.run_failed")), "err");
+          return;
+        }
+        startObsidianize();
+      }).catch(function (err) {
+        setStatus("Cleanup: " + ((err && err.message) || String(err || "") || "—"), "err");
+      });
+      return;
+    }
+    startObsidianize();
   }
 
   function pickFolderObs(kind) {
@@ -2155,7 +2557,7 @@
     $("obsTemplate").addEventListener("change", function () {
       api.set_obsidianize_template($("obsTemplate").value);
     });
-    $("btnObsScan").addEventListener("click", runObsScan);
+    $("btnObsScan").addEventListener("click", function () { runObsScan(); });
     $("btnObsRun").addEventListener("click", runObs);
     $("btnObsOpen").addEventListener("click", function () {
       api.obs_open_folder($("obsDir").value.trim());

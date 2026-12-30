@@ -1,4 +1,4 @@
-# Архитектура - Obsidianizer v0.7.4
+# Архитектура - Obsidianizer v0.8.0
 
 ## Обзор
 

@@ -163,14 +163,20 @@ header .version { margin-left: auto; font-size: 11px; color: #4a5568; user-selec
 
 /* Tab-1 collapsible tree rows */
 .obs-toggle {
-  background: none;
-  border: none;
+  background: transparent;
+  border: 1px solid var(--panel-border);
+  border-radius: 4px;
   cursor: pointer;
-  padding: 0 4px;
-  font-size: 12px;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 14px;
+  text-align: center;
   color: inherit;
 }
-.obs-toggle:hover { background: var(--hover); }
+.obs-toggle:hover { background: var(--hover); border-color: var(--accent); }
 
 /* Tab-1 exclusion chips */
 .obs-rules-row {
@@ -557,6 +563,15 @@ button.ghost:hover { background: #2a3444; }
 }
 .modal-actions .spacer { flex: 1; }
 
+/* ── in-app confirmation modal (JS window.confirm is unreliable in WebView2) */
+
+.confirm-box { width: 520px; }
+.confirm-text {
+  padding: 16px;
+  white-space: pre-wrap;
+  line-height: 1.5;
+}
+
 /* ── topic builder modal ─────────────────────────────────────────────── */
 
 .topic-box { width: 720px; }
@@ -908,7 +923,21 @@ select option { background: #121826; color: var(--fg); }
 .splitter.hidden { display: none; }
 body.dragging-splitter { user-select: none; }
 
-.obs-table td.mono { font-family: var(--mono); max-width: 320px; overflow: hidden; text-overflow: ellipsis; }
+.obs-table td.mono { font-family: var(--mono); }
+/* Tab-1 checkbox states: green = Obsidianized, muted green = partially
+   Obsidianized (missing cards in the subtree / excluded cards pending cleanup),
+   disabled = folder is excluded (exclusion always wins). */
+.obs-table input[data-obs-check] { accent-color: var(--ok); cursor: pointer; }
+.obs-table input[data-obs-check]:disabled { cursor: not-allowed; opacity: 0.45; }
+.obs-table input[data-obs-check].obs-indet { accent-color: #5f8f78; opacity: 0.85; }
+/* Folder path column: at least 100 monospace characters, never ellipsized.
+   The table grows to the full path and .obs-result scrolls horizontally. */
+.obs-table td.obs-path {
+  min-width: 100ch;
+  max-width: none;
+  overflow: visible;
+  text-overflow: clip;
+}
 .obs-table .s-ok { color: var(--ok); }
 .obs-table .s-stale { color: var(--warn); }
 .obs-table .s-missing { color: var(--dim); }

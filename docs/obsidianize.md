@@ -240,26 +240,45 @@ adjust the checks → Obsidianize only the checked ones.
   (`.git, node_modules, venv, __pycache__, build, dist, .obsidian`), so system
   names can never be removed by editing `config.yml`. No second exclusion
   system exists.
-- **Rule vs Selection.** The rule sets the *default* checkbox
-  (`system` / `user` / `hidden` badge, unchecked); the checkbox sets only the
-  *current run*. Unchecking never creates a rule; checking an excluded folder
-  processes it once (override) without touching `config.yml`. To make an
-  exclusion permanent, use “Add to exclusions” (or the Processing tab) and
-  rescan.
-- **Subtree cascade.** Excluding/unchecking a folder covers its whole subtree;
-  discovery lists such folders as a single leaf and never reads inside them.
+- **Checkbox = desired state.** Checked means “this folder must be
+  Obsidianized”; unchecked means “must be empty”. On scan a non-excluded folder
+  is checked when it or a nested folder already has Obsidianizer files; new
+  subfolders inside an Obsidianized project are pulled in automatically. The
+  root row is an aggregate: its check reflects the whole tree but does not
+  force top-level projects on. Excluded folders (`system` / `user` / `hidden`
+  badge) are always unchecked and disabled — the exclusion rule wins.
+- **Tri-state checkbox.** Normal green: checked and fully Obsidianized (every
+  checked folder in the subtree has a card, and excluded folders hold no
+  Obsidianizer files). Muted green: checked but partially Obsidianized — new
+  folders in the subtree still have no card, or excluded folders still hold
+  cards that will be cleaned. Unchecked: empty / pending cleanup.
+- **Checking a folder** cascades to every non-excluded nested folder and checks
+  ancestor containers; nothing is created until Obsidianize is pressed.
+- **Unchecking a folder** cascades to the whole subtree and asks OK/Cancel when
+  there are Obsidianizer files to remove: OK only marks the folders for cleanup,
+  Cancel restores the previous checkbox state. Nothing is deleted immediately.
+- **Obsidianize synchronizes.** First it cleans every unchecked folder
+  (including all excluded folders and their subtrees, since exclusion wins):
+  own cards (`obsidianizer: true`), `*_заметки.md` (also orphaned ones
+  recognized by frontmatter/template) and own `*_обзор.md` reviews. Then it
+  creates/updates cards in the checked folders. Foreign/user files are never
+  deleted and are reported as skipped. With only pending cleanup and no checked
+  folders the run is allowed and only cleans.
+- **Subtree cascade.** Excluding a folder covers its whole subtree; discovery
+  lists it as a single leaf and never reads inside it.
 - **Parent containers.** Selecting a deep folder auto-creates its ancestor
   chain to the root as structural navigation cards (so `⬆ Up` never dangles);
   ancestors never trigger processing of their own content.
-- **Zero selection is safe.** With nothing checked the run button is disabled
-  (GUI) and the core is a no-op — never a full-tree run by accident.
+- **Zero selection is safe.** With nothing checked and nothing to clean the run
+  button is disabled (GUI) and the core is a no-op — never a full-tree run by
+  accident.
 - **What selection does NOT change.** Selection controls only card
   *generation*: the parent `Folders` table still lists unselected children as
   inventory `[[wiki]]` links (frozen renderer — some links may point at cards
   that were never created), and fingerprint/hash/version logic is untouched
   (`RENDER_VERSION` is not bumped by this feature).
-- **Rescan** re-applies system+user rules, defaults new folders by rule, and
-  keeps manual checks of surviving rows.
+- **Rescan** re-applies system+user rules, recomputes defaults for new rows,
+  keeps manual checks of surviving rows, and recomputes the muted-green state.
 - CLI `--select` takes comma-separated card-relative rels (`--select "."`
   means the root); unknown rels are rejected with an error.
 
@@ -329,3 +348,8 @@ everything is keyed in the **card-folder basis**:
   stripped from every key — no heuristics.
 - `obs_scan` logs every stale-card diff (root, folder rel, added/removed/
   changed counters) to `obsidianizer.log` for post-mortem checks.
+- **Scan index.** `scan-hash-index.json` (next to `config.yml`, gitignored) is
+  a persistent per-file content-hash cache keyed by `(path, size, mtime_ns)`.
+  `obs_scan` and `update_cards` reuse it: unchanged files are not re-read, only
+  new/changed files are hashed; the first scan builds the index. A missing or
+  corrupt index silently falls back to a full re-hash.

@@ -27,6 +27,7 @@ import json
 import logging
 import os
 import re
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -245,6 +246,16 @@ class UpdateSummary:
     updated: int = 0
     skipped: int = 0
     conflicts: list[str] = field(default_factory=list)
+    failed: list[str] = field(default_factory=list)
+
+
+@dataclass
+class CleanupSummary:
+    """Result of one cleanup_excluded_artifacts run."""
+
+    dirs: int = 0
+    removed: list[str] = field(default_factory=list)
+    skipped: list[str] = field(default_factory=list)
     failed: list[str] = field(default_factory=list)
 
 
@@ -1652,6 +1663,98 @@ def _card_rel_key(folder: FolderScan, rel: str) -> str:
     return rel[len(prefix):] if rel.startswith(prefix) else rel
 
 
+# --------------------------------------------------------------------------
+# Persistent content-hash cache (scan/update acceleration)
+# --------------------------------------------------------------------------
+
+_HASH_INDEX_VERSION = 1
+_ACTIVE_HASH_CACHE: "HashCache | None" = None
+
+
+def _cache_key(path: Path) -> str:
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+    return os.path.normcase(str(resolved))
+
+
+class HashCache:
+    """Per-file content-hash cache keyed by (path, size, mtime_ns).
+
+    Repeated scans of the same tree skip reading file contents when neither
+    size nor mtime changed; changed/touched files are re-hashed once and the
+    entry is refreshed. The returned hash is always the sha1 of the bytes read
+    at least once for that exact (size, mtime_ns) pair.
+    """
+
+    def __init__(self, path: Path | None = None):
+        self.path = Path(path) if path else None
+        self.entries: dict[str, list] = {}
+        self.dirty = False
+
+    @classmethod
+    def load(cls, path: Path | None) -> "HashCache":
+        cache = cls(path)
+        if path is None:
+            return cache
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("version") == _HASH_INDEX_VERSION:
+                entries = data.get("files") or {}
+                if isinstance(entries, dict):
+                    cache.entries = entries
+        except (OSError, ValueError):
+            cache.entries = {}
+        return cache
+
+    def get(self, path: Path, size: int, mtime_ns: int) -> str | None:
+        ent = self.entries.get(_cache_key(path))
+        if isinstance(ent, list) and len(ent) == 3:
+            if ent[0] == size and ent[1] == mtime_ns and isinstance(ent[2], str) and ent[2]:
+                return ent[2]
+        return None
+
+    def put(self, path: Path, size: int, mtime_ns: int, digest: str) -> None:
+        if not digest:
+            return
+        key = _cache_key(path)
+        ent = [int(size), int(mtime_ns), str(digest)]
+        if self.entries.get(key) != ent:
+            self.entries[key] = ent
+            self.dirty = True
+
+    def save(self) -> bool:
+        if not self.path or not self.dirty:
+            return False
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_name(self.path.name + ".tmp")
+            payload = {"version": _HASH_INDEX_VERSION, "files": self.entries}
+            tmp.write_text(
+                json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                encoding="utf-8",
+            )
+            os.replace(tmp, self.path)
+            self.dirty = False
+            return True
+        except OSError:
+            return False
+
+
+@contextmanager
+def use_hash_cache(cache: "HashCache | None"):
+    """Activate a hash cache for ``_compute_content_hashes`` calls in scope."""
+
+    global _ACTIVE_HASH_CACHE
+    prev = _ACTIVE_HASH_CACHE
+    _ACTIVE_HASH_CACHE = cache
+    try:
+        yield cache
+    finally:
+        _ACTIVE_HASH_CACHE = prev
+
+
 def _compute_content_hashes(folder: FolderScan) -> dict[str, str]:
     """sha1 of the FULL content of every direct file of the folder.
 
@@ -1661,16 +1764,29 @@ def _compute_content_hashes(folder: FolderScan) -> dict[str, str]:
     rel (the same basis :func:`folder_fingerprint` consumes). An unreadable
     file yields "" — not a valid hash, so it always counts as changed and
     the card refreshes as soon as the file becomes readable again.
+
+    When a :class:`HashCache` is active (see :func:`use_hash_cache`), files
+    whose (size, mtime_ns) match the cached entry are not read again.
     """
 
     hashes: dict[str, str] = {}
+    cache = _ACTIVE_HASH_CACHE
     for f in folder.files:
+        file_path = folder.path / f.name
+        if cache is not None:
+            cached = cache.get(file_path, f.size, f.mtime_ns)
+            if cached is not None:
+                hashes[f.rel] = cached
+                continue
         try:
             h = hashlib.sha1()
-            with open(folder.path / f.name, "rb") as fh:
+            with open(file_path, "rb") as fh:
                 for chunk in iter(lambda: fh.read(1024 * 1024), b""):
                     h.update(chunk)
-            hashes[f.rel] = h.hexdigest()[:12]
+            digest = h.hexdigest()[:12]
+            hashes[f.rel] = digest
+            if cache is not None:
+                cache.put(file_path, f.size, f.mtime_ns, digest)
         except OSError:
             hashes[f.rel] = ""
     return hashes
@@ -2163,6 +2279,28 @@ def update_cards(
     recursive: bool = True,
     selection: set[str] | list[str] | None = None,
     selection_provided: bool = False,
+    hash_cache: "HashCache | None" = None,
+) -> UpdateSummary:
+    """Public wrapper: optionally activates a content-hash cache."""
+
+    if hash_cache is None:
+        return _update_cards_impl(
+            root, cfg, on_progress, dry_run, recursive, selection, selection_provided
+        )
+    with use_hash_cache(hash_cache):
+        return _update_cards_impl(
+            root, cfg, on_progress, dry_run, recursive, selection, selection_provided
+        )
+
+
+def _update_cards_impl(
+    root: Path,
+    cfg: ObsidianizeConfig | None = None,
+    on_progress=None,
+    dry_run: bool = False,
+    recursive: bool = True,
+    selection: set[str] | list[str] | None = None,
+    selection_provided: bool = False,
 ) -> UpdateSummary:
     """Create/refresh cards for the whole tree.
 
@@ -2281,6 +2419,215 @@ def _norm_sel_rel(rel: str | None) -> str | None:
     if any(p in ("", ".", "..") for p in parts):
         return None
     return s
+
+
+def _review_is_ours(content: str) -> bool:
+    """True when a ``*_обзор.md`` file has the AI-review frontmatter shape."""
+
+    try:
+        props = parse_frontmatter(content)
+    except Exception:  # noqa: BLE001 — unreadable frontmatter is never ours
+        return False
+    return props.get("type") == "обзор" and bool(props.get("generated"))
+
+
+def _notes_is_ours(content: str) -> bool:
+    """True when an orphaned ``*_заметки.md`` file has the Obsidianizer shape.
+
+    Used when the paired card is already gone: the notes file is still ours if
+    its frontmatter carries the Obsidianizer notes fields (current or legacy
+    user-field names) or the default working-notes heading. A foreign file
+    that merely happens to share the suffix is left untouched.
+    """
+
+    try:
+        props = parse_frontmatter(content)
+    except Exception:  # noqa: BLE001 — unreadable frontmatter is never ours
+        props = {}
+    if isinstance(props, dict):
+        if any(k in props for k in ("file_comments", "folder_comments")):
+            return True
+        hits = sum(1 for k in YAML_KEYS if k in props)
+        legacy_hits = sum(1 for k in OLD_KEY_MAP if k in props)
+        if hits + legacy_hits >= 3:
+            return True
+    body = _strip_frontmatter(content.lstrip("\ufeff"))
+    return body.lstrip().startswith("# Рабочие заметки")
+
+
+def _cleanup_unlink(
+    path: Path, rel: str, summary: CleanupSummary, dry_run: bool
+) -> None:
+    file_rel = _join_rel(rel, path.name)
+    if dry_run:
+        summary.removed.append(file_rel)
+        return
+    try:
+        path.unlink()
+        summary.removed.append(file_rel)
+    except OSError:
+        summary.failed.append(file_rel)
+
+
+def owned_artifacts(directory: Path) -> list[Path]:
+    """Existing Obsidianizer-owned derived files of one folder.
+
+    Ownership rule (shared with cleanup): own card by ``obsidianizer: true``;
+    notes file as a pair with our card, or (when the card is already gone) by
+    its Obsidianizer frontmatter/template shape; review by its frontmatter
+    shape (``type: обзор`` + ``generated``) or as a pair with our card.
+    Foreign files are never returned.
+    """
+
+    name = directory.name
+    card_p = directory / (name + ".md")
+    notes_p = directory / (name + NOTES_SUFFIX)
+    review_p = directory / (name + REVIEW_SUFFIX)
+
+    card_owned = False
+    if card_p.is_file():
+        try:
+            card_owned = card_is_ours(card_p.read_text(encoding="utf-8"))
+        except OSError:
+            card_owned = False
+
+    out: list[Path] = []
+    if card_owned:
+        out.append(card_p)
+    # Notes files belong to the Obsidianizer as a pair with our card, or —
+    # when the card was already deleted — when the notes file still carries
+    # the Obsidianizer frontmatter/template shape. A foreign file that merely
+    # shares the suffix is never considered ours.
+    if notes_p.is_file():
+        if card_owned:
+            out.append(notes_p)
+        else:
+            try:
+                notes_owned = _notes_is_ours(notes_p.read_text(encoding="utf-8"))
+            except OSError:
+                notes_owned = False
+            if notes_owned:
+                out.append(notes_p)
+    if review_p.is_file():
+        review_owned = card_owned
+        if not review_owned:
+            try:
+                review_owned = _review_is_ours(review_p.read_text(encoding="utf-8"))
+            except OSError:
+                review_owned = False
+        if review_owned:
+            out.append(review_p)
+    return out
+
+
+def _cleanup_one_dir(
+    directory: Path, rel: str, summary: CleanupSummary, dry_run: bool
+) -> None:
+    """Remove Obsidianizer-owned derived files of one folder (never foreign)."""
+
+    name = directory.name
+    owned = set(owned_artifacts(directory))
+    candidates = (
+        directory / (name + ".md"),
+        directory / (name + NOTES_SUFFIX),
+        directory / (name + REVIEW_SUFFIX),
+    )
+    for cand in candidates:
+        try:
+            exists = cand.is_file()
+        except OSError:
+            exists = False
+        if not exists:
+            continue
+        if cand in owned:
+            _cleanup_unlink(cand, rel, summary, dry_run)
+        else:
+            summary.skipped.append(_join_rel(rel, cand.name))
+
+
+def cleanup_excluded_artifacts(
+    root: Path,
+    rels: list[str] | set[str] | None,
+    *,
+    protect: list[str] | set[str] | None = None,
+    dry_run: bool = False,
+) -> CleanupSummary:
+    """Delete Obsidianizer-created notes in unselected/excluded folders.
+
+    For every directory listed in ``rels`` (card-relative posix paths, ``""``
+    is the scan root) and its subdirectories:
+
+    * ``<dir>.md`` card — only when it carries ``obsidianizer: true``;
+    * ``<dir>_заметки.md`` notes file — only when the paired card is ours;
+    * ``<dir>_обзор.md`` AI review — only when its frontmatter is the review
+      shape (``type: обзор`` + ``generated``) or the paired card is ours.
+
+    Foreign/user files are never touched: they are reported in ``skipped``
+    instead. ``protect`` lists selected (checked) rels; every selected rel and
+    its ancestor chain are skipped (ancestors are structural containers the
+    next run needs). ``dry_run`` reports what would be removed without writes.
+    """
+
+    root = Path(root)
+    if not root.is_dir():
+        raise NotADirectoryError(f"Не папка: {root}")
+
+    protect_set: set[str] = set()
+    for r in protect or []:
+        n = _norm_sel_rel(r)
+        if n is None:
+            continue
+        protect_set.add(n)
+        if n:
+            parts = n.split("/")
+            for i in range(1, len(parts)):
+                protect_set.add("/".join(parts[:i]))
+            protect_set.add("")
+
+    clean_roots: list[str] = []
+    for r in rels or []:
+        n = _norm_sel_rel(r)
+        if n is not None and n not in clean_roots:
+            clean_roots.append(n)
+
+    summary = CleanupSummary()
+    seen: set[str] = set()
+    for rel in clean_roots:
+        base = root if rel == "" else root.joinpath(*rel.split("/"))
+        try:
+            if not base.is_dir() or base.is_symlink():
+                continue
+        except OSError:
+            continue
+        stack = [rel]
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            cur_dir = root if cur == "" else root.joinpath(*cur.split("/"))
+            if cur not in protect_set:
+                summary.dirs += 1
+                try:
+                    _cleanup_one_dir(cur_dir, cur, summary, dry_run)
+                except Exception:  # noqa: BLE001 — isolate a bad folder
+                    summary.failed.append(cur or ".")
+            try:
+                entries = sorted(
+                    os.scandir(cur_dir), key=lambda e: e.name.casefold()
+                )
+            except OSError:
+                summary.failed.append(cur or ".")
+                continue
+            children: list[str] = []
+            for entry in entries:
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        children.append(_join_rel(cur, entry.name))
+                except OSError:
+                    continue
+            stack.extend(reversed(children))
+    return summary
 
 
 def _account_summary(

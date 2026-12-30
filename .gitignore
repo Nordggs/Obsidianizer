@@ -34,6 +34,7 @@ _context/
 
 # Ownership manifest and generated indexes
 .obsidianizer-manifest.json
+scan-hash-index.json
 build_new/
 dist_new/
 build-onefile/

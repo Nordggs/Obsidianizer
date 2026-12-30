@@ -35,6 +35,19 @@ def test_check_reports_version():
     assert "пакет:" in proc.stdout
 
 
+def test_bat_launcher_finds_python_fallback_chain():
+    """The double-click launcher must not rely on a bare `python` in PATH.
+
+    Precedence: project .venv -> Windows ``py -3`` launcher -> ``python``.
+    """
+    bat = (ROOT / "Obsidianizer.bat").read_text(encoding="utf-8")
+    assert ".venv\\Scripts\\python.exe" in bat
+    assert "py -3" in bat
+    assert "python -c" in bat
+    assert "Obsidianizer.py" in bat
+    assert 'set "EXITCODE=%ERRORLEVEL%"' in bat
+
+
 def test_missing_webview_prints_guidance_and_exits(monkeypatch):
     # Force 'import webview' to fail; the launcher must explain and exit 1
     # instead of opening a window (which would raise an unrelated traceback).
